@@ -88,6 +88,11 @@ fn resolve_line_rise_at(index int, ranges []LineRise) int {
 }
 
 fn compute_line_rises(layout PangoLayout) []LineRise {
+	// Plain layouts with no PangoAttrList cannot carry rise attributes; skip the
+	// extra layout iterator pass completely.
+	if layout.get_attributes() == unsafe { nil } {
+		return []LineRise{}
+	}
 	mut line_rises := []LineRise{}
 	mut iter := layout.get_iter()
 	if iter.is_nil() {
@@ -199,6 +204,7 @@ fn process_run(mut items []Item, mut all_glyphs []Glyph, vertical_pen_y f64,
 	start_glyph_idx := all_glyphs.len
 	mut width := f64(0)
 	infos := glyph_string.glyphs
+	line_height := cfg.primary_ascent + cfg.primary_descent
 
 	for i in 0 .. num_glyphs {
 		unsafe {
@@ -222,7 +228,6 @@ fn process_run(mut items []Item, mut all_glyphs []Glyph, vertical_pen_y f64,
 			// Formula: final_y_adv = -(ascent + descent)
 			// Why: Screen Y increases downward, so negative advance moves pen down
 
-			line_height := cfg.primary_ascent + cfg.primary_descent
 			final_x_off, final_y_off, final_x_adv, final_y_adv := match cfg.orientation {
 				.horizontal {
 					compute_glyph_transform_horizontal(x_off, y_off, x_adv, y_adv)

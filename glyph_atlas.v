@@ -24,6 +24,8 @@ const max_allocation_size = i64(1024 * 1024 * 1024) // 1GB
 
 // Max glyph bitmap size (256x256 pixels). Prevents oversized emoji from consuming atlas.
 const max_glyph_size = 256
+// Retain up to 256 KiB in Renderer.raster_scratch (matches 256x256x4 max glyph size).
+const max_raster_scratch_cap = max_glyph_size * max_glyph_size * 4
 
 // check_allocation_size validates width * height * channels won't overflow or exceed limits.
 // Returns validated size or error with specific cause.
@@ -338,7 +340,8 @@ fn (mut renderer Renderer) load_glyph(cfg LoadGlyphConfig) !CachedGlyph {
 		return CachedGlyph{} // space or empty glyph
 	}
 
-	bitmap := ft_bitmap_to_bitmap(&ft_bitmap, cfg.face, cfg.target_height)!
+	bitmap := ft_bitmap_to_bitmap_into(&ft_bitmap, cfg.face, cfg.target_height, mut
+		renderer.raster_scratch)!
 
 	cached, reset, reset_page := match int(ft_bitmap.pixel_mode) {
 		C.FT_PIXEL_MODE_BGRA { renderer.atlas.insert_bitmap(bitmap, 0, bitmap.height)! }
@@ -346,15 +349,12 @@ fn (mut renderer Renderer) load_glyph(cfg LoadGlyphConfig) !CachedGlyph {
 			renderer.atlas.insert_bitmap(bitmap, int(glyph.bitmap_left), int(glyph.bitmap_top))!
 		}
 	}
+	if renderer.raster_scratch.cap > max_raster_scratch_cap {
+		renderer.raster_scratch = []u8{cap: 16384}
+	}
 
 	if reset {
-		// Only invalidate entries on the reset page
-		for key, c in renderer.cache {
-			if c.page == reset_page {
-				renderer.cache.delete(key)
-				renderer.cache_ages.delete(key)
-			}
-		}
+		renderer.invalidate_reset_page_cache(reset_page)
 	}
 
 	return cached
@@ -423,21 +423,34 @@ fn (mut renderer Renderer) load_stroked_glyph(cfg LoadGlyphConfig,
 		return CachedGlyph{} // empty glyph
 	}
 
-	bitmap := ft_bitmap_to_bitmap(ft_bitmap, cfg.face, cfg.target_height)!
+	bitmap := ft_bitmap_to_bitmap_into(ft_bitmap, cfg.face, cfg.target_height, mut
+		renderer.raster_scratch)!
 
 	cached, reset, reset_page := renderer.atlas.insert_bitmap(bitmap, int(bmp_glyph.left),
 		int(bmp_glyph.top))!
+	if renderer.raster_scratch.cap > max_raster_scratch_cap {
+		renderer.raster_scratch = []u8{cap: 16384}
+	}
 
 	if reset {
-		for key, c in renderer.cache {
-			if c.page == reset_page {
-				renderer.cache.delete(key)
-				renderer.cache_ages.delete(key)
-			}
-		}
+		renderer.invalidate_reset_page_cache(reset_page)
 	}
 
 	return cached
+}
+
+fn (mut renderer Renderer) invalidate_reset_page_cache(reset_page int) {
+	renderer.evict_keys_scratch.clear()
+	for key, c in renderer.cache {
+		if c.page == reset_page {
+			renderer.evict_keys_scratch << key
+		}
+	}
+	for key in renderer.evict_keys_scratch {
+		renderer.cache.delete(key)
+		renderer.cache_ages.delete(key)
+	}
+	renderer.evict_keys_scratch.clear()
 }
 
 // ft_bitmap_to_bitmap converts a raw FreeType bitmap (GRAY, MONO, or BGRA) into
@@ -462,26 +475,53 @@ fn (mut renderer Renderer) load_stroked_glyph(cfg LoadGlyphConfig,
 // - emoji bitmap exceeds max glyph size (256x256)
 // - LCD bitmap width < 3
 pub fn ft_bitmap_to_bitmap(bmp &C.FT_Bitmap, ft_face &C.FT_FaceRec, target_height int) !Bitmap {
+	mut data := []u8{}
+	return ft_bitmap_to_bitmap_into(bmp, ft_face, target_height, mut data)
+}
+
+// ft_bitmap_to_bitmap_into converts `bmp` into `scratch` (reusing its backing
+// allocation when large enough) and returns a `Bitmap` view over `scratch`.
+@[direct_array_access]
+fn ft_bitmap_to_bitmap_into(bmp &C.FT_Bitmap, _ft_face &C.FT_FaceRec, _target_height int, mut scratch []u8) !Bitmap {
 	if bmp.buffer == 0 || bmp.width == 0 || bmp.rows == 0 {
 		return error('empty bitmap')
 	}
 
-	mut width := int(bmp.width)
-	mut height := int(bmp.rows)
+	raw_width := int(bmp.width)
+	height := int(bmp.rows)
 	channels := 4
 
-	// Calculate output buffer size (always RGBA)
-	out_length := i64(width) * i64(height) * i64(channels)
-	if out_length > max_i32 || out_length <= 0 {
-		return error('bitmap size overflow: ${width}x${height}')
+	mut out_width := raw_width
+	if bmp.pixel_mode == u8(C.FT_PIXEL_MODE_LCD) {
+		if raw_width < 3 {
+			return error('invalid LCD bitmap width: ${raw_width}')
+		}
+		out_width = raw_width / 3
+	} else if bmp.pixel_mode == u8(C.FT_PIXEL_MODE_BGRA) {
+		if raw_width > max_glyph_size || height > max_glyph_size {
+			max_sz := max_glyph_size
+			return error('emoji bitmap exceeds max size ${max_sz}x${max_sz}: ${raw_width}x${height}')
+		}
 	}
 
-	// Allocate output buffer - don't clone from input as FT buffer layout varies by pixel mode
-	mut data := []u8{len: int(out_length)}
+	// Calculate output buffer size once (avoids double-allocation on LCD mode).
+	out_length := i64(out_width) * i64(height) * i64(channels)
+	if out_length > max_i32 || out_length <= 0 {
+		return error('bitmap size overflow: ${out_width}x${height}')
+	}
+	needed := int(out_length)
+	if scratch.cap < needed {
+		scratch = []u8{len: needed}
+	} else {
+		unsafe {
+			scratch.len = needed
+		}
+	}
 
 	// Hoist pitch direction check outside loops
 	pitch_positive := bmp.pitch >= 0
 	abs_pitch := if pitch_positive { bmp.pitch } else { -bmp.pitch }
+	row_stride := out_width * 4
 
 	match bmp.pixel_mode {
 		u8(C.FT_PIXEL_MODE_GRAY) {
@@ -489,13 +529,14 @@ pub fn ft_bitmap_to_bitmap(bmp &C.FT_Bitmap, ft_face &C.FT_FaceRec, target_heigh
 			for y in 0 .. height {
 				src_y := if pitch_positive { y } else { height - 1 - y }
 				row := unsafe { bmp.buffer + src_y * abs_pitch }
-				for x in 0 .. width {
+				mut dst_idx := y * row_stride
+				for x in 0 .. out_width {
 					val := unsafe { row[x] }
-					i := (y * width + x) * 4
-					data[i + 0] = 255
-					data[i + 1] = 255
-					data[i + 2] = 255
-					data[i + 3] = gamma_table[val]
+					scratch[dst_idx + 0] = 255
+					scratch[dst_idx + 1] = 255
+					scratch[dst_idx + 2] = 255
+					scratch[dst_idx + 3] = gamma_table[val]
+					dst_idx += 4
 				}
 			}
 		}
@@ -503,75 +544,54 @@ pub fn ft_bitmap_to_bitmap(bmp &C.FT_Bitmap, ft_face &C.FT_FaceRec, target_heigh
 			for y in 0 .. height {
 				src_y := if pitch_positive { y } else { height - 1 - y }
 				row := unsafe { bmp.buffer + src_y * abs_pitch }
-				for x in 0 .. width {
-					byte := unsafe { row[x >> 3] }
+				mut dst_idx := y * row_stride
+				for x in 0 .. out_width {
+					b := unsafe { row[x >> 3] }
 					bit := 7 - (x & 7)
-					val := if ((byte >> bit) & 1) != 0 { u8(255) } else { u8(0) }
-
-					i := (y * width + x) * 4
-					data[i + 0] = 255
-					data[i + 1] = 255
-					data[i + 2] = 255
-					data[i + 3] = val
+					val := if ((b >> bit) & 1) != 0 { u8(255) } else { u8(0) }
+					scratch[dst_idx + 0] = 255
+					scratch[dst_idx + 1] = 255
+					scratch[dst_idx + 2] = 255
+					scratch[dst_idx + 3] = val
+					dst_idx += 4
 				}
 			}
 		}
 		u8(C.FT_PIXEL_MODE_LCD) {
-			// FreeType LCD bitmaps are 3x wider (physical subpixels)
-			if width < 3 {
-				return error('invalid LCD bitmap width: ${width}')
-			}
-			logical_width := width / 3
-
-			// Re-allocate data for correct logical dimensions
-			new_len := logical_width * height * 4
-			data = []u8{len: new_len}
-
 			for y in 0 .. height {
 				src_y := if pitch_positive { y } else { height - 1 - y }
 				row := unsafe { bmp.buffer + src_y * abs_pitch }
-				for x in 0 .. logical_width {
-					// Fetch subpixels (R, G, B)
-					r := unsafe { row[x * 3 + 0] }
-					g := unsafe { row[x * 3 + 1] }
-					b := unsafe { row[x * 3 + 2] }
-
-					// Simple average for alpha (approximation for standard blending)
-					// This allows subpixel AA to work with standard alpha blending
+				mut dst_idx := y * row_stride
+				for x in 0 .. out_width {
+					src_x := x * 3
+					r := unsafe { row[src_x + 0] }
+					g := unsafe { row[src_x + 1] }
+					b := unsafe { row[src_x + 2] }
 					avg := (int(r) + int(g) + int(b)) / 3
-
-					i := (y * logical_width + x) * 4
-					data[i + 0] = r
-					data[i + 1] = g
-					data[i + 2] = b
-					data[i + 3] = u8(avg)
+					scratch[dst_idx + 0] = r
+					scratch[dst_idx + 1] = g
+					scratch[dst_idx + 2] = b
+					scratch[dst_idx + 3] = u8(avg)
+					dst_idx += 4
 				}
 			}
-			// Update width to logical width for the returned Bitmap struct
-			width = logical_width
 		}
 		u8(C.FT_PIXEL_MODE_BGRA) {
-			// Clamp to max glyph size per CONTEXT.md decision
-			if width > max_glyph_size || height > max_glyph_size {
-				max_sz := max_glyph_size
-				return error('emoji bitmap exceeds max size ${max_sz}x${max_sz}: ${width}x${height}')
-			}
-
 			// Copy BGRA to RGBA without scaling
 			// GPU handles scaling via destination rect (GL_LINEAR sampler)
 			for y in 0 .. height {
 				src_y := if pitch_positive { y } else { height - 1 - y }
 				row := unsafe { bmp.buffer + src_y * abs_pitch }
-				for x in 0 .. width {
+				mut dst_idx := y * row_stride
+				for x in 0 .. out_width {
 					src := unsafe { row + x * 4 }
-					i := (y * width + x) * 4
-					data[i + 0] = unsafe { src[2] } // R
-					data[i + 1] = unsafe { src[1] } // G
-					data[i + 2] = unsafe { src[0] } // B
-					data[i + 3] = unsafe { src[3] } // A
+					scratch[dst_idx + 0] = unsafe { src[2] } // R
+					scratch[dst_idx + 1] = unsafe { src[1] } // G
+					scratch[dst_idx + 2] = unsafe { src[0] } // B
+					scratch[dst_idx + 3] = unsafe { src[3] } // A
+					dst_idx += 4
 				}
 			}
-			// Native resolution stored, GPU handles scaling via destination rect
 		}
 		else {
 			log.error('${@FILE_LINE}: unsupported FT pixel mode: ${bmp.pixel_mode}')
@@ -580,10 +600,10 @@ pub fn ft_bitmap_to_bitmap(bmp &C.FT_Bitmap, ft_face &C.FT_FaceRec, target_heigh
 	}
 
 	return Bitmap{
-		width:    width
+		width:    out_width
 		height:   height
 		channels: channels
-		data:     data
+		data:     scratch
 	}
 }
 
@@ -912,12 +932,15 @@ fn copy_bitmap_to_page(mut page AtlasPage, bmp Bitmap, x int, y int) ! {
 		return
 	}
 
-	row_bytes := bmp.width * 4
-	for row in 0 .. bmp.height {
-		unsafe {
-			src_ptr := &u8(bmp.data.data) + (row * bmp.width * 4)
-			dst_ptr := &u8(page.staging_back.data) + ((y + row) * page.width + x) * 4
-			vmemcpy(dst_ptr, src_ptr, row_bytes)
+	src_stride := bmp.width * 4
+	dst_stride := page.width * 4
+	unsafe {
+		mut src_ptr := &u8(bmp.data.data)
+		mut dst_ptr := &u8(page.staging_back.data) + (y * page.width + x) * 4
+		for _ in 0 .. bmp.height {
+			vmemcpy(dst_ptr, src_ptr, src_stride)
+			src_ptr += src_stride
+			dst_ptr += dst_stride
 		}
 	}
 }

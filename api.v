@@ -658,12 +658,10 @@ fn (mut ts TextSystem) get_or_create_layout(text string, cfg TextConfig) !&Cache
 
 	key := ts.get_cache_key(text, &cfg)
 
-	if key in ts.cache {
+	if mut item := ts.cache[key] {
 		$if profile ? {
 			ts.layout_cache_hits++
 		}
-		// unreachable: map access after 'key in ts.cache' check
-		mut item := ts.cache[key] or { panic('unreachable') }
 		item.last_access = time.ticks()
 		return item
 	}
@@ -836,29 +834,29 @@ $if profile ? {
 
 		return ProfileMetrics{
 			// Timing from Context (layout) and Renderer (rasterize/upload/draw)
-			layout_time_ns:    ts.ctx.layout_time_ns
-			rasterize_time_ns: ts.renderer.rasterize_time_ns
-			upload_time_ns:    ts.renderer.upload_time_ns
-			draw_time_ns:      ts.renderer.draw_time_ns
+			layout_time_ns:         ts.ctx.layout_time_ns
+			rasterize_time_ns:      ts.renderer.rasterize_time_ns
+			upload_time_ns:         ts.renderer.upload_time_ns
+			draw_time_ns:           ts.renderer.draw_time_ns
 			// Glyph cache from Renderer
-			glyph_cache_hits:      ts.renderer.glyph_cache_hits
-			glyph_cache_misses:    ts.renderer.glyph_cache_misses
-			glyph_cache_evictions: ts.renderer.glyph_cache_evictions
+			glyph_cache_hits:       ts.renderer.glyph_cache_hits
+			glyph_cache_misses:     ts.renderer.glyph_cache_misses
+			glyph_cache_evictions:  ts.renderer.glyph_cache_evictions
 			// Layout cache from TextSystem
 			layout_cache_hits:      ts.layout_cache_hits
 			layout_cache_misses:    ts.layout_cache_misses
 			layout_cache_evictions: ts.eviction_count
 			layout_cache_size:      ts.cache.len
 			// Atlas from GlyphAtlas (via Renderer)
-			atlas_inserts:      ts.renderer.atlas.atlas_inserts
-			atlas_grows:        ts.renderer.atlas.atlas_grows
-			atlas_resets:       ts.renderer.atlas.atlas_resets
-			atlas_used_pixels:  used_pixels
-			atlas_total_pixels: total_pixels
-			atlas_page_count:   ts.renderer.atlas.pages.len
+			atlas_inserts:          ts.renderer.atlas.atlas_inserts
+			atlas_grows:            ts.renderer.atlas.atlas_grows
+			atlas_resets:           ts.renderer.atlas.atlas_resets
+			atlas_used_pixels:      used_pixels
+			atlas_total_pixels:     total_pixels
+			atlas_page_count:       ts.renderer.atlas.pages.len
 			// Memory from GlyphAtlas
-			current_atlas_bytes: ts.renderer.atlas.current_atlas_bytes
-			peak_atlas_bytes:    ts.renderer.atlas.peak_atlas_bytes
+			current_atlas_bytes:    ts.renderer.atlas.current_atlas_bytes
+			peak_atlas_bytes:       ts.renderer.atlas.peak_atlas_bytes
 		}
 	}
 
