@@ -15,14 +15,16 @@ pub:
 
 pub struct Renderer {
 mut:
-	ctx               &gg.Context
-	atlas             GlyphAtlas
-	cache             map[u64]CachedGlyph
-	cache_ages        map[u64]u64 // key -> last_used_frame
-	max_cache_entries int              = 4096 // capacity limit (enforced minimum 256)
-	scale_factor      f32              = 1.0
-	scale_inv         f32              = 1.0
-	ft_stroker        &C.FT_StrokerRec = unsafe { nil }
+	ctx                &gg.Context
+	atlas              GlyphAtlas
+	cache              map[u64]CachedGlyph
+	cache_ages         map[u64]u64 // key -> last_used_frame
+	max_cache_entries  int              = 4096 // capacity limit (enforced minimum 256)
+	scale_factor       f32              = 1.0
+	scale_inv          f32              = 1.0
+	ft_stroker         &C.FT_StrokerRec = unsafe { nil }
+	raster_scratch     []u8  // reusable RGBA conversion buffer (avoids per-glyph allocs)
+	evict_keys_scratch []u64 // reusable key buffer for page reset invalidation
 pub mut:
 	// Profile timing fields - only accessed when -d profile is used
 	rasterize_time_ns     i64
@@ -46,13 +48,15 @@ pub fn new_renderer_with_config(mut ctx gg.Context, scale_factor f32,
 	safe_scale := if scale_factor > 0 { scale_factor } else { 1.0 }
 	max := if cfg.max_glyph_cache_entries < 256 { 256 } else { cfg.max_glyph_cache_entries }
 	return &Renderer{
-		ctx:               ctx
-		atlas:             atlas
-		cache:             map[u64]CachedGlyph{}
-		cache_ages:        map[u64]u64{}
-		max_cache_entries: max
-		scale_factor:      safe_scale
-		scale_inv:         1.0 / safe_scale
+		ctx:                ctx
+		atlas:              atlas
+		cache:              map[u64]CachedGlyph{}
+		cache_ages:         map[u64]u64{}
+		max_cache_entries:  max
+		scale_factor:       safe_scale
+		scale_inv:          1.0 / safe_scale
+		raster_scratch:     []u8{cap: 16384}
+		evict_keys_scratch: []u64{cap: 64}
 	}
 }
 
@@ -75,13 +79,15 @@ pub fn new_renderer_atlas_size_with_config(mut ctx gg.Context, width int, height
 	safe_scale := if scale_factor > 0 { scale_factor } else { 1.0 }
 	max := if cfg.max_glyph_cache_entries < 256 { 256 } else { cfg.max_glyph_cache_entries }
 	return &Renderer{
-		ctx:               ctx
-		atlas:             atlas
-		cache:             map[u64]CachedGlyph{}
-		cache_ages:        map[u64]u64{}
-		max_cache_entries: max
-		scale_factor:      safe_scale
-		scale_inv:         1.0 / safe_scale
+		ctx:                ctx
+		atlas:              atlas
+		cache:              map[u64]CachedGlyph{}
+		cache_ages:         map[u64]u64{}
+		max_cache_entries:  max
+		scale_factor:       safe_scale
+		scale_inv:          1.0 / safe_scale
+		raster_scratch:     []u8{cap: 16384}
+		evict_keys_scratch: []u64{cap: 64}
 	}
 }
 
@@ -95,6 +101,8 @@ pub fn (mut r Renderer) free() {
 	r.atlas.free()
 	r.cache.clear()
 	r.cache_ages.clear()
+	r.raster_scratch.clear()
+	r.evict_keys_scratch.clear()
 }
 
 // commit updates GPU texture if atlas changed. Call once per frame after draws.
@@ -394,14 +402,12 @@ fn (mut renderer Renderer) get_or_load_glyph(item Item, glyph Glyph, bin int,
 	size_hash := u64(target_h) * 0x9E3779B97F4A7C15
 	key := font_id ^ (index_with_bin << 32) ^ (stroke_q << 48) ^ size_hash
 
-	if key in renderer.cache {
+	if cached := renderer.cache[key] {
 		$if profile ? {
 			renderer.glyph_cache_hits++
 		}
 		// Update LRU age
 		renderer.cache_ages[key] = renderer.atlas.frame_counter
-		// unreachable: map access after 'key in renderer.cache' check
-		cached := renderer.cache[key] or { panic('unreachable') }
 
 		// Secondary key validation in debug builds
 		$if debug {
@@ -444,8 +450,8 @@ fn (mut renderer Renderer) get_or_load_glyph(item Item, glyph Glyph, bin int,
 		subpixel_bin: u8(bin)
 	}
 
-	// Evict oldest if at capacity
-	if renderer.cache.len >= renderer.max_cache_entries && key !in renderer.cache {
+	// Evict oldest if at capacity (key is known absent from the lookup above)
+	if renderer.cache.len >= renderer.max_cache_entries {
 		renderer.evict_oldest_glyph()
 	}
 

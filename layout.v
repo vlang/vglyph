@@ -329,8 +329,9 @@ fn build_layout_from_pango(layout PangoLayout, text string, scale_factor f32,
 		}
 	}
 
-	mut all_glyphs := []Glyph{}
-	mut items := []Item{}
+	line_count := C.pango_layout_get_line_count(layout.ptr)
+	mut all_glyphs := []Glyph{cap: text.len}
+	mut items := []Item{cap: if line_count > 0 { line_count } else { 1 }}
 	line_rises := compute_line_rises(layout)
 
 	// Track cumulative vertical position for vertical text stacking
